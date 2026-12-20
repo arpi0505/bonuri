@@ -1,1 +1,8 @@
+# clasp – project link (not secret, but local only)
 .clasp.json
+# never commit clasp login tokens
+.clasprc.json
+# OS / editor
+.DS_Store
+.vscode/
+node_modules/
