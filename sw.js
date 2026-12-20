@@ -1,6 +1,6 @@
 // Service worker: păstrează aplicația pe telefon ca să se deschidă și fără internet.
 // La orice modificare a fișierelor, crește numărul versiunii de mai jos.
-const CACHE = 'bonuri-v1';
+const CACHE = 'bonuri-v3';
 const SHELL = ['./', './index.html', './app.js', './style.css', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 

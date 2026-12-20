@@ -27,7 +27,7 @@
       <div id="queueBanner" class="banner" hidden></div>
 
       <div id="scanStart">
-        <p class="hint">Fotografiază bonul întreg, pe o suprafață închisă la culoare, cu lumină bună. Pentru bonuri lungi poți adăuga mai multe poze.</p>
+        <p class="hint">Fotografiază bonul întreg, pe o suprafață închisă la culoare, cu lumină bună. Pentru bonuri lungi adaugă mai multe poze. Bonurile se citesc în fundal: poți fotografia următorul imediat.</p>
         <div id="thumbs" class="thumbs"></div>
         <div class="btn-row">
           <label class="btn big">📷 Fă poză
@@ -38,7 +38,7 @@
           </label>
         </div>
         <button id="btnRead" class="btn primary block" hidden>Citește bonul</button>
-        <button id="btnLater" class="btn secondary block" hidden>Păstrează pe telefon și citește mai târziu</button>
+        <div id="jobs" class="jobs"></div>
       </div>
 
       <form id="review" hidden autocomplete="off"></form>
@@ -57,12 +57,11 @@
         <label>Subcategorie<select name="subcategory" required></select></label>
         <div class="grid2">
           <label>Plătit de<select name="payer"></select></label>
-          <label>Cont<select name="account"></select></label>
+          <label>Plată<select name="payment_method">
+            <option value="card">card</option><option value="numerar">numerar</option>
+            <option value="mixt">mixt</option><option value="necunoscut">necunoscut</option>
+          </select></label>
         </div>
-        <label>Metodă de plată<select name="payment_method">
-          <option value="card">card</option><option value="numerar">numerar</option>
-          <option value="mixt">mixt</option><option value="necunoscut">necunoscut</option>
-        </select></label>
         <label>Notă<input name="note" placeholder="opțional"></label>
         <button class="btn primary block" type="submit">Salvează</button>
       </form>
@@ -95,7 +94,7 @@
         </label>
         <label>PIN<input name="pin" type="password" required inputmode="numeric"></label>
         <label>Cine folosește telefonul<select name="user"></select></label>
-        <label>Cont implicit<select name="account"></select></label>
+        <label class="check"><input type="checkbox" name="autoSave"> Salvează automat bonurile citite cu încredere ridicată (fără verificare)</label>
         <button class="btn primary block" type="submit">Salvează și testează conexiunea</button>
         <p id="settingsStatus" class="hint"></p>
       </form>

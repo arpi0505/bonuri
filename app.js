@@ -48,10 +48,12 @@ function busy(on, text) { $('#overlay').hidden = !on; if (text) $('#overlayText'
 
 /* ───────────── Stare ───────────── */
 const state = {
-  settings: LS.get('settings', { url: '', pin: '', user: '', account: '' }),
+  settings: LS.get('settings', { url: '', pin: '', user: '', autoSave: true }),
   config: LS.get('config', DEFAULT_CONFIG),
   photos: [],          // [{mimeType, data(base64), preview(objectURL)}] – doar în memorie
   draft: null,         // bonul citit, în curs de verificare
+  reviewJobId: null,
+  doneJobs: [],        // bonuri salvate în sesiunea curentă (doar pentru afișare)
   catTouched: false
 };
 const cfg = () => state.config || DEFAULT_CONFIG;
@@ -140,48 +142,150 @@ function renderThumbs() {
     `<div class="thumb"><img src="${p.preview}" alt="poza ${i + 1}"><button type="button" data-rm="${i}" aria-label="Șterge">×</button></div>`).join('');
   const has = state.photos.length > 0;
   $('#btnRead').hidden = !has;
-  $('#btnLater').hidden = !has || navigator.onLine;
   $('label.btn.big:first-child').firstChild.textContent = has ? '📷 Încă o poză ' : '📷 Fă poză ';
 }
 
-/* ───────────── Citire bon ───────────── */
-async function readReceipt() {
+/* ───────────── Citire bon în fundal (coadă de bonuri) ───────────── */
+// Fiecare bon devine un „job”: se citește în fundal, iar tu poți fotografia următorul.
+// Pozele stau DOAR pe telefon (IndexedDB) până sunt citite, apoi sunt șterse.
+// Încredere ridicată + sume corecte → salvare automată. Altfel → „De verificat”.
+let working = false;
+
+async function startReading() {
   if (!state.photos.length) return;
-  if (!navigator.onLine) { toast('Ești offline. Păstrează bonul pe telefon și citește-l mai târziu.'); renderThumbs(); return; }
-  busy(true, 'Citesc bonul… (5–20 secunde)');
-  try {
-    const images = state.photos.map((p) => ({ mimeType: p.mimeType, data: p.data }));
-    const { data } = await api('scan', { images });
-    busy(false);
-    if (!data.is_receipt) { toast('Nu pare a fi un bon. Încearcă o poză mai clară.', 4000); return; }
-    clearPhotos(); // pozele dispar din memorie imediat după citire
-    if (state.pendingScanId) { await idbDelete(state.pendingScanId); state.pendingScanId = null; refreshQueueBanner(); }
-    openReview(data);
-  } catch (e) {
-    busy(false);
-    if (e instanceof NetError) toast('Fără internet. Poți păstra bonul pe telefon.', 4000);
-    else toast(e.message, 5000);
-    renderThumbs();
-  }
+  const job = { id: uuid(), created: Date.now(), status: 'queued', images: state.photos.map((p) => ({ mimeType: p.mimeType, data: p.data })) };
+  await jobPut(job);
+  clearPhotos();
+  toast(navigator.onLine ? 'Se citește în fundal. Poți fotografia următorul bon.' : 'Fără internet: bonul se citește automat când revii online.', 3500);
+  renderJobs();
+  processJobs();
 }
 
-/* ───────────── Verificare bon (review) ───────────── */
-function openReview(data) {
-  state.draft = {
+function draftFromScan(data) {
+  return {
     id: uuid(),
-    store: data.store_name || '', cui: data.cui || '', city: data.city || '',
-    date: data.date || today(), time: data.time || '', receipt_number: data.receipt_number || '',
-    total: data.total || 0, vat_total: data.vat_total || 0, discounts_total: data.discounts_total || 0,
+    store: data.store_name || '', cui: data.cui || '', city: '',
+    date: data.date || today(), time: '', receipt_number: '',
+    total: data.total || 0, vat_total: 0, discounts_total: data.discounts_total || 0,
     payment_method: data.payment_method || 'necunoscut',
-    payer: state.settings.user || cfg().payers[0], account: state.settings.account || '',
+    payer: state.settings.user || cfg().payers[0],
     category: data.category || 'Altele', confidence: data.confidence || '', notes: data.notes || '', model: data.model || '',
     note: '', source: 'scanare',
     items: (data.items || []).map((it) => Object.assign({}, it))
   };
+}
+
+function sumDiff(d) {
+  const sum = d.items.reduce((s, it) => s + parseNum(it.total), 0);
+  return r2(sum - parseNum(d.discounts_total) - parseNum(d.total));
+}
+
+function isConfident(d) {
+  return d.confidence === 'ridicată' && Math.abs(sumDiff(d)) < 0.06 && d.items.length > 0 &&
+    d.store.trim() !== '' && !!d.date && parseNum(d.total) > 0;
+}
+
+const fmtSec = (ms) => (ms / 1000).toLocaleString('ro-RO', { maximumFractionDigits: 1 }) + ' s';
+
+async function processJobs() {
+  if (working) return;
+  working = true;
+  try {
+    while (navigator.onLine) {
+      const queued = (await jobAll()).filter((j) => j.status === 'queued').sort((a, b) => a.created - b.created);
+      if (!queued.length) break;
+      const job = queued[0];
+      job.status = 'reading'; await jobPut(job); renderJobs();
+      const t0 = performance.now();
+      try {
+        const { data } = await api('scan', { images: job.images });
+        job.timing = Object.assign({ client_ms: Math.round(performance.now() - t0) }, data.timing || {});
+        console.log('[Bonuri] timp citire', job.timing);
+        if (!data.is_receipt) {
+          job.status = 'error'; job.message = 'Nu pare a fi un bon. Fă o poză mai clară.'; job.images = null;
+        } else {
+          job.images = null; // poza nu mai e necesară
+          job.draft = draftFromScan(data);
+          if (state.settings.autoSave !== false && isConfident(job.draft)) {
+            const res = await trySave(draftToPayload(job.draft));
+            if (res.duplicate) { job.status = 'duplicate'; job.message = res.duplicate; }
+            else { await jobDelete(job.id); addDone(job.draft, res.queued ? 'queued' : 'auto', job.timing); renderJobs(); continue; }
+          } else {
+            job.status = 'review';
+          }
+        }
+      } catch (e) {
+        if (e instanceof NetError) { job.status = 'queued'; await jobPut(job); break; }
+        job.status = 'error'; job.message = e.message; // poza rămâne, se poate reîncerca
+      }
+      await jobPut(job);
+      renderJobs();
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    working = false;
+    renderJobs();
+  }
+}
+
+function addDone(d, how, timing) {
+  state.doneJobs.unshift({ store: d.store, total: parseNum(d.total), how, timing, at: Date.now() });
+  state.doneJobs = state.doneJobs.slice(0, 8);
+}
+
+async function renderJobs() {
+  let jobs = [];
+  try { jobs = await jobAll(); } catch (e) { /* IndexedDB indisponibil */ }
+  jobs.sort((a, b) => a.created - b.created);
+  const t = (j) => j.timing ? ` · ⏱ ${fmtSec(j.timing.client_ms)}` : '';
+  const rows = jobs.map((j) => {
+    const d = j.draft;
+    const what = d ? `${esc(d.store || '—')} · ${lei(d.total)}` : '';
+    const del = `<button type="button" class="icon-btn" data-job-del="${esc(j.id)}" aria-label="Șterge">🗑️</button>`;
+    switch (j.status) {
+      case 'queued': return `<div class="job"><span>${navigator.onLine ? '⏳ În așteptare…' : '📴 Fără internet – se citește când revii online'}</span>${del}</div>`;
+      case 'reading': return `<div class="job"><span><span class="mini-spin"></span> Se citește bonul…</span></div>`;
+      case 'review': return `<div class="job warn"><span>✋ De verificat · ${what}<br><small>încredere ${esc(d.confidence)}${t(j)}</small></span>
+        <span class="job-actions"><button type="button" class="btn small" data-job-open="${esc(j.id)}">Verifică</button>${del}</span></div>`;
+      case 'duplicate': return `<div class="job warn"><span>⚠️ Posibil duplicat · ${what}<br><small>${esc(j.message)}</small></span>
+        <span class="job-actions"><button type="button" class="btn small" data-job-open="${esc(j.id)}">Verifică</button>${del}</span></div>`;
+      case 'error': return `<div class="job bad"><span>❌ ${esc(j.message)}</span>
+        <span class="job-actions">${j.images ? `<button type="button" class="btn small" data-job-retry="${esc(j.id)}">Reîncearcă</button>` : ''}${del}</span></div>`;
+      default: return '';
+    }
+  });
+  const done = state.doneJobs.map((x) => `<div class="job ok"><span>${x.how === 'queued' ? '📤 Salvat pe telefon (se trimite)' : x.how === 'auto' ? '✅ Salvat automat' : '✅ Salvat'} · ${esc(x.store)} · ${lei(x.total)}${x.timing ? ` · ⏱ ${fmtSec(x.timing.client_ms)}` : ''}</span></div>`);
+  const box = $('#jobs');
+  if (!rows.length && !done.length) { box.innerHTML = ''; return; }
+  box.innerHTML = (rows.length ? `<h3>Bonuri în lucru</h3>${rows.join('')}` : '') + (done.length ? `<h3>Salvate recent</h3>${done.join('')}` : '');
+}
+
+async function onJobsClick(e) {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.jobDel) {
+    if (!confirm('Ștergi acest bon din listă? (nu se salvează nimic)')) return;
+    await jobDelete(b.dataset.jobDel); renderJobs();
+  } else if (b.dataset.jobRetry) {
+    const j = (await jobAll()).find((x) => x.id === b.dataset.jobRetry);
+    if (j) { j.status = 'queued'; j.message = ''; await jobPut(j); renderJobs(); processJobs(); }
+  } else if (b.dataset.jobOpen) {
+    const j = (await jobAll()).find((x) => x.id === b.dataset.jobOpen);
+    if (j && j.draft) openReview(j.draft, j.id, j.status === 'duplicate' ? j.message : '', j.timing);
+  }
+}
+
+/* ───────────── Verificare bon (review) ───────────── */
+function openReview(draft, jobId, warning, timing) {
+  state.draft = JSON.parse(JSON.stringify(draft));
+  state.reviewJobId = jobId || null;
+  state.reviewWarning = warning || '';
+  state.reviewTiming = timing || null;
   state.catTouched = false;
   $('#scanStart').hidden = true;
   $('#review').hidden = false;
   renderReview();
+  window.scrollTo(0, 0);
 }
 
 function renderReview() {
@@ -191,19 +295,17 @@ function renderReview() {
   $('#review').innerHTML = `
     <div class="card">
       <div class="row-between"><h2>Verifică bonul</h2>${conf}</div>
+      ${state.reviewWarning ? `<p class="hint warn">⚠️ ${esc(state.reviewWarning)}</p>` : ''}
       ${d.notes ? `<p class="hint warn">${esc(d.notes)}</p>` : ''}
+      ${state.reviewTiming ? `<p class="hint">⏱ citit în ${fmtSec(state.reviewTiming.client_ms)} (Gemini ${fmtSec(state.reviewTiming.gemini_ms || 0)} · ${esc(state.reviewTiming.model || '')}${state.reviewTiming.escalated ? ' · recitit cu modelul puternic' : ''})</p>` : ''}
       <label>Magazin<input data-f="store" value="${esc(d.store)}"></label>
       <div class="grid2">
         <label>Data<input data-f="date" type="date" value="${esc(d.date)}"></label>
-        <label>Ora<input data-f="time" value="${esc(d.time)}" placeholder="hh:mm"></label>
+        <label>Plătit de<select data-f="payer">${opts(c.payers, d.payer)}</select></label>
       </div>
       <div class="grid2">
         <label>Total (lei)<input data-f="total" inputmode="decimal" value="${esc(d.total)}"></label>
         <label>Plată<select data-f="payment_method">${opts(c.paymentMethods, d.payment_method)}</select></label>
-      </div>
-      <div class="grid2">
-        <label>Plătit de<select data-f="payer">${opts(c.payers, d.payer)}</select></label>
-        <label>Cont<select data-f="account"><option value="">—</option>${opts(c.accounts, d.account)}</select></label>
       </div>
       <label>Categorie bon<select data-f="category">${opts(catNames(), d.category)}</select></label>
       <label>Notă<input data-f="note" value="${esc(d.note)}" placeholder="opțional"></label>
@@ -252,7 +354,7 @@ function updateSumCheck() {
   const sum = r2(d.items.reduce((s, it) => s + parseNum(it.total), 0));
   const total = parseNum(d.total);
   const disc = parseNum(d.discounts_total);
-  const diff = r2(sum - disc - total);
+  const diff = sumDiff(d);
   const ok = Math.abs(diff) < 0.06;
   $('#sumCheck').className = 'sumcheck ' + (ok ? 'ok' : 'bad');
   $('#sumCheck').innerHTML = `Suma produselor: <b>${lei(sum)}</b>${disc ? ` − discount bon ${lei(disc)}` : ''} · Total bon: <b>${lei(total)}</b>` +
@@ -295,23 +397,24 @@ function onReviewClick(e) {
   } else if (t.dataset.rmitem !== undefined) {
     d.items.splice(Number(t.dataset.rmitem), 1); renderReview();
   } else if (t.id === 'btnCancelReview') {
-    if (confirm('Renunți la acest bon? Datele citite se pierd.')) closeReview();
+    closeReview(); // bonul rămâne în listă, „De verificat”
   }
 }
 
 function closeReview() {
-  state.draft = null;
+  state.draft = null; state.reviewJobId = null; state.reviewWarning = ''; state.reviewTiming = null;
   $('#review').hidden = true; $('#review').innerHTML = '';
   $('#scanStart').hidden = false;
   renderThumbs();
+  renderJobs();
 }
 
 function draftToPayload(d) {
   return {
-    id: d.id, store: d.store.trim(), cui: d.cui, city: d.city, date: d.date, time: d.time,
+    id: d.id, store: d.store.trim(), cui: d.cui, city: d.city, date: d.date, time: '',
     receipt_number: d.receipt_number, total: parseNum(d.total), vat_total: parseNum(d.vat_total),
     discounts_total: parseNum(d.discounts_total), payment_method: d.payment_method, payer: d.payer,
-    account: d.account, category: d.category, source: d.source, confidence: d.confidence,
+    account: '', category: d.category, source: d.source, confidence: d.confidence,
     note: (d.note || '').trim(), added_by: state.settings.user || '',
     items: d.items.filter((it) => (it.name_clean || '').trim() || parseNum(it.total)).map((it) => ({
       name_raw: it.name_raw || it.name_clean, name_clean: (it.name_clean || it.name_raw || '').trim(),
@@ -321,83 +424,96 @@ function draftToPayload(d) {
   };
 }
 
+/** Trimite un bon. Întoarce {saved} | {duplicate: mesaj} | {queued} (offline). Alte erori → excepție. */
+async function trySave(payload, force) {
+  try {
+    const res = await api('save', { receipt: payload, force: !!force });
+    return { saved: true, already: !!res.already };
+  } catch (e) {
+    if (e.data && e.data.duplicate) return { duplicate: e.message };
+    if (e instanceof NetError) {
+      const q = LS.get('saveQueue', []); q.push(payload); LS.set('saveQueue', q);
+      refreshQueueBanner();
+      return { queued: true };
+    }
+    throw e;
+  }
+}
+
 async function saveReceipt(payload, onDone) {
   if (!payload.items.length) { toast('Adaugă cel puțin un produs.'); return; }
   if (!payload.store) { toast('Completează magazinul.'); return; }
   busy(true, 'Salvez…');
   try {
-    let res;
-    try { res = await api('save', { receipt: payload }); }
-    catch (e) {
-      if (e.data && e.data.duplicate) {
-        busy(false);
-        if (!confirm(e.message + '\n\nSalvezi oricum?')) return;
-        busy(true, 'Salvez…');
-        res = await api('save', { receipt: payload, force: true });
-      } else throw e;
+    let res = await trySave(payload);
+    if (res.duplicate) {
+      busy(false);
+      if (!confirm(res.duplicate + '\n\nSalvezi oricum?')) return;
+      busy(true, 'Salvez…');
+      res = await trySave(payload, true);
     }
     busy(false);
-    toast(res.already ? 'Bonul era deja salvat.' : 'Salvat ✓');
-    onDone && onDone();
+    toast(res.queued ? 'Fără internet: salvat pe telefon, se trimite automat mai târziu.' : res.already ? 'Bonul era deja salvat.' : 'Salvat ✓', res.queued ? 4000 : 2500);
+    onDone && onDone(res);
   } catch (e) {
     busy(false);
-    if (e instanceof NetError) {
-      const q = LS.get('saveQueue', []); q.push(payload); LS.set('saveQueue', q);
-      toast('Fără internet: salvat pe telefon, se trimite automat mai târziu.', 4000);
-      refreshQueueBanner();
-      onDone && onDone();
-    } else toast(e.message, 5000);
+    toast(e.message, 5000);
   }
 }
 
-/* ───────────── Coadă offline ───────────── */
-// Bonuri citite dar nesalvate (fără internet la salvare) → localStorage (doar text).
-// Poze necitite (fără internet la scanare) → IndexedDB, DOAR pe telefon, șterse după citire.
-const DB_NAME = 'bonuri', STORE = 'pendingScans';
+/* ───────────── Stocare pe telefon ───────────── */
+// Bonuri citite dar netrimise (fără internet) → localStorage (doar text).
+// Bonuri în lucru (poze necitite / de verificat) → IndexedDB, DOAR pe telefon.
+const DB_NAME = 'bonuri', DB_VER = 2, JOBS = 'jobs', LEGACY = 'pendingScans';
 function idb() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'id' });
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(LEGACY)) db.createObjectStore(LEGACY, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(JOBS)) db.createObjectStore(JOBS, { keyPath: 'id' });
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
-async function idbTx(mode, fn) {
+async function idbTx(store, mode, fn) {
   const db = await idb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, mode); const st = tx.objectStore(STORE);
+    const tx = db.transaction(store, mode); const st = tx.objectStore(store);
     const out = fn(st);
-    tx.oncomplete = () => resolve(out && out.result !== undefined ? out.result : out);
+    tx.oncomplete = () => resolve(out && out.result !== undefined ? out.result : undefined);
     tx.onerror = () => reject(tx.error);
   });
 }
-const idbPut = (v) => idbTx('readwrite', (s) => { s.put(v); });
-const idbDelete = (id) => idbTx('readwrite', (s) => { s.delete(id); });
-const idbAll = () => idbTx('readonly', (s) => s.getAll());
+const jobPut = (v) => idbTx(JOBS, 'readwrite', (s) => { s.put(v); });
+const jobDelete = (id) => idbTx(JOBS, 'readwrite', (s) => { s.delete(id); });
+const jobAll = () => idbTx(JOBS, 'readonly', (s) => s.getAll());
 
-async function keepForLater() {
-  if (!state.photos.length) return;
-  await idbPut({ id: uuid(), created: Date.now(), images: state.photos.map((p) => ({ mimeType: p.mimeType, data: p.data })) });
-  clearPhotos();
-  toast('Păstrat pe telefon. Îl citești când ai internet.');
-  refreshQueueBanner();
+/** La pornire: bonurile rămase „în citire” (aplicația a fost închisă) revin în coadă; migrează coada veche. */
+async function restoreJobs() {
+  try {
+    for (const j of await jobAll()) if (j.status === 'reading') { j.status = 'queued'; await jobPut(j); }
+    const legacy = await idbTx(LEGACY, 'readonly', (s) => s.getAll());
+    for (const l of legacy || []) {
+      await jobPut({ id: l.id, created: l.created, status: 'queued', images: l.images });
+      await idbTx(LEGACY, 'readwrite', (s) => { s.delete(l.id); });
+    }
+  } catch (e) { console.error(e); }
 }
 
 async function refreshQueueBanner() {
-  let scans = [];
-  try { scans = await idbAll(); } catch (e) { /* IndexedDB indisponibil */ }
   const saves = LS.get('saveQueue', []);
   const b = $('#queueBanner');
-  if (!scans.length && !saves.length) { b.hidden = true; b.innerHTML = ''; }
+  if (!saves.length) { b.hidden = true; b.innerHTML = ''; }
   else {
     b.hidden = false;
-    b.innerHTML = [
-      saves.length ? `<div>📤 ${saves.length} bon(uri) salvate pe telefon, netrimise. <button type="button" class="btn small" data-q="flush">Trimite</button></div>` : '',
-      scans.length ? `<div>📷 ${scans.length} bon(uri) de citit. <button type="button" class="btn small" data-q="scan">Citește următorul</button></div>` : ''
-    ].join('');
+    b.innerHTML = `<div>📤 ${saves.length} bon(uri) salvate pe telefon, netrimise. <button type="button" class="btn small" data-q="flush">Trimite</button></div>`;
   }
+  let jobs = [];
+  try { jobs = await jobAll(); } catch (e) { /* */ }
   const info = $('#queueInfo');
-  if (info) info.textContent = `${saves.length} bonuri netrimise · ${scans.length} poze de citit`;
+  if (info) info.textContent = `${saves.length} bonuri netrimise · ${jobs.length} bonuri în lucru`;
 }
 
 async function flushQueue(silent) {
@@ -415,17 +531,6 @@ async function flushQueue(silent) {
   else if (!silent && left.length) toast('Nu am putut trimite. Încearcă mai târziu.');
 }
 
-async function loadNextPendingScan() {
-  const scans = await idbAll();
-  if (!scans.length) return;
-  const s = scans.sort((a, b) => a.created - b.created)[0];
-  clearPhotos();
-  state.photos = s.images.map((im) => ({ mimeType: im.mimeType, data: im.data, preview: 'data:' + im.mimeType + ';base64,' + im.data }));
-  state.pendingScanId = s.id;
-  renderThumbs();
-  readReceipt();
-}
-
 /* ───────────── Manual ───────────── */
 function renderManual() {
   const f = $('#manualForm');
@@ -437,7 +542,6 @@ function renderManual() {
     f.dataset.ready = '1';
   }
   f.payer.innerHTML = opts(c.payers, state.settings.user || c.payers[0]);
-  f.account.innerHTML = '<option value="">—</option>' + opts(c.accounts, state.settings.account);
 }
 
 function resetManual() {
@@ -455,7 +559,7 @@ async function loadHistory() {
     box.innerHTML = items.map((r) => `
       <div class="hist" data-id="${esc(r.id)}">
         <div class="hist-main">
-          <div><b>${esc(r.store)}</b><br><small>${esc(r.date)} ${esc(r.time)} · ${esc(r.category)} · ${esc(r.payer)}${r.source === 'manual' ? ' · manual' : ''}</small></div>
+          <div><b>${esc(r.store)}</b><br><small>${esc(r.date)} · ${esc(r.category)} · ${esc(r.payer)}${r.source === 'manual' ? ' · manual' : ''}</small></div>
           <div class="amount">${lei(r.total)}</div>
         </div>
         <div class="hist-detail" hidden></div>
@@ -475,7 +579,7 @@ async function toggleHistory(el) {
     det.innerHTML = `<table class="items">${items.map((it) => `
       <tr><td>${esc(it.name_clean)}<br><small>${esc(it.category)} › ${esc(it.subcategory)}${it.quantity !== 1 ? ' · ' + esc(it.quantity) + ' ' + esc(it.unit || '') : ''}</small></td>
       <td class="num">${lei(it.total)}</td></tr>`).join('')}</table>
-      <p class="hint">${esc(receipt.payment_method)} · ${esc(receipt.account || '—')} ${receipt.note ? '· ' + esc(receipt.note) : ''}</p>
+      <p class="hint">${esc(receipt.payment_method)}${receipt.note ? ' · ' + esc(receipt.note) : ''}</p>
       <button type="button" class="btn small danger" data-del="${esc(receipt.id)}">Șterge bonul</button>`;
   } catch (e) { det.innerHTML = `<p class="hint warn">${esc(e.message)}</p>`; }
 }
@@ -515,14 +619,14 @@ function renderSettings() {
   const f = $('#settingsForm'); const s = state.settings; const c = cfg();
   f.url.value = s.url || ''; f.pin.value = s.pin || '';
   f.user.innerHTML = opts(c.payers, s.user || c.payers[0]);
-  f.account.innerHTML = '<option value="">—</option>' + opts(c.accounts, s.account);
+  f.autoSave.checked = s.autoSave !== false;
   refreshQueueBanner();
 }
 
 async function saveSettings(e) {
   e.preventDefault();
   const f = e.target;
-  state.settings = { url: f.url.value.trim(), pin: f.pin.value.trim(), user: f.user.value, account: f.account.value };
+  state.settings = { url: f.url.value.trim(), pin: f.pin.value.trim(), user: f.user.value, autoSave: f.autoSave.checked };
   LS.set('settings', state.settings);
   $('#settingsStatus').textContent = 'Testez…';
   try {
@@ -539,8 +643,9 @@ async function saveSettings(e) {
 /* ───────────── Pornire ───────────── */
 function updateNet() {
   $('#netStatus').hidden = navigator.onLine;
-  if (navigator.onLine) flushQueue(true);
+  if (navigator.onLine) { flushQueue(true); processJobs(); }
   renderThumbs();
+  renderJobs();
 }
 
 function init() {
@@ -553,14 +658,12 @@ function init() {
     const b = e.target.closest('[data-rm]'); if (!b) return;
     const p = state.photos.splice(Number(b.dataset.rm), 1)[0];
     if (p && p.preview && p.preview.startsWith('blob:')) URL.revokeObjectURL(p.preview);
-    if (!state.photos.length) state.pendingScanId = null;
     renderThumbs();
   });
-  $('#btnRead').addEventListener('click', readReceipt);
-  $('#btnLater').addEventListener('click', keepForLater);
+  $('#btnRead').addEventListener('click', startReading);
+  $('#jobs').addEventListener('click', onJobsClick);
   $('#queueBanner').addEventListener('click', (e) => {
-    const b = e.target.closest('[data-q]'); if (!b) return;
-    if (b.dataset.q === 'flush') flushQueue(false); else loadNextPendingScan();
+    const b = e.target.closest('[data-q]'); if (b) flushQueue(false);
   });
 
   const review = $('#review');
@@ -570,7 +673,13 @@ function init() {
   review.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur(); } });
   review.addEventListener('submit', (e) => {
     e.preventDefault();
-    saveReceipt(draftToPayload(state.draft), closeReview);
+    const jobId = state.reviewJobId;
+    const d = state.draft;
+    saveReceipt(draftToPayload(d), async (res) => {
+      if (jobId) await jobDelete(jobId);
+      addDone(d, res && res.queued ? 'queued' : 'manual', null);
+      closeReview();
+    });
   });
 
   const mf = $('#manualForm');
@@ -582,7 +691,7 @@ function init() {
     const payload = {
       id: uuid(), store: mf.store.value.trim(), cui: '', city: '', date: mf.date.value || today(), time: '',
       receipt_number: '', total, vat_total: 0, discounts_total: 0, payment_method: mf.payment_method.value,
-      payer: mf.payer.value, account: mf.account.value, category: mf.category.value, source: 'manual',
+      payer: mf.payer.value, account: '', category: mf.category.value, source: 'manual',
       confidence: '', note: mf.note.value.trim(), added_by: state.settings.user || '',
       items: [{ name_raw: mf.store.value.trim(), name_clean: mf.store.value.trim(), quantity: 1, unit: '', unit_price: total,
         discount: 0, total, category: mf.category.value, subcategory: mf.subcategory.value }]
@@ -602,8 +711,8 @@ function init() {
 
   window.addEventListener('online', updateNet);
   window.addEventListener('offline', updateNet);
-  updateNet();
-  refreshQueueBanner();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) processJobs(); });
+  restoreJobs().then(() => { updateNet(); refreshQueueBanner(); });
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   if (!state.settings.url || !state.settings.pin) showView('settings');

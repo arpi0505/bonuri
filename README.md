@@ -66,11 +66,15 @@ Open the app **from the icon**. On iPhone, the installed app has separate storag
 
 ## Daily use
 
-- **Scanează**: take a photo (or several for a long receipt) → **Citește bonul** → check the store, total and products → **Salvează**. If the sum check turns red, a price was misread: fix it or add or delete a product.
+- **Scanează**: take a photo (or several for a long receipt) → **Citește bonul**. The receipt is read **in the background**, so you can photograph the next one right away. The list underneath shows each receipt:
+  - **✅ Salvat automat**: high confidence and the totals add up, so it was saved without asking (you can turn this off in Setări).
+  - **✋ De verificat**: lower confidence. Tap **Verifică**, fix anything, **Salvează**. If the sum check turns red, a price was misread.
+  - **⚠️ Posibil duplicat**: already in the sheet? Check it and decide.
+  - **⏱**: how long the reading took (details on the review screen).
 - **Manual**: expenses without a receipt (parking, market, cash).
 - **Istoric**: the latest receipts. Tap one to see its products or delete it.
 - **Rezumat**: per month, by category, by who paid, top subcategories and stores.
-- **No internet:** a scanned and checked receipt is kept on the phone and sent automatically later. A photo you couldn't read yet can be kept on the phone (**Păstrează pe telefon…**) and read later from the banner at the top.
+- **No internet:** photos wait on the phone and are read automatically when you're back online (even if you close the app in between). Saved receipts that couldn't be sent go out automatically too.
 - Scan receipts **the same day**, because thermal paper fades. Put the receipt on a dark surface in good light.
 
 ## The data in the Sheet
@@ -84,14 +88,23 @@ At the end of the 2–3 months, the Sheet goes straight into the detailed analys
 ## Changes
 
 - **Categories, accounts, people**: edit `CATEGORIES`, `ACCOUNTS`, `PAYERS` at the top of `Code.gs` → publish a new version (step 3) → in the app, press **Salvează și testează conexiunea** once to load the new lists.
-- **Gemini model**: if Google retires `gemini-2.5-flash`, add a script property `GEMINI_MODEL` with the current Flash model's name from AI Studio. If the main model hits a limit or error, the backend automatically tries `GEMINI_FALLBACK_MODEL` (default `gemini-2.5-flash-lite`).
+- **Gemini models**: by default `gemini-3.5-flash-lite` reads every receipt (fastest, large free limit, thinking `minimal`). `gemini-3.8-flash` (stronger, thinking `low`) is used (a) if the first model is unavailable, and (b) as a **second opinion** when a receipt comes back with low confidence or totals that don't add up. Override with the Script properties `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`, `GEMINI_THINKING`, `GEMINI_FALLBACK_THINKING`. No code change needed.
 - **App changes** (files in `app/`): upload the new files to GitHub and increase `CACHE = 'bonuri-v1'` → `v2` in `sw.js`, so the phones pick up the new version.
+
+## Security built in
+
+- **Wrong PIN:** after 5 wrong attempts, access is blocked for 15 minutes (for everyone). If you lock yourselves out, run `unlockPin` in the Apps Script editor.
+- **Daily limit:** at most 60 receipt readings per day for both phones together (change it with the Script property `MAX_SCANS_PER_DAY`). Manual entry still works above the limit.
+- **Photos:** max 4 per receipt, max ~3 MB each, JPEG/PNG/WebP only.
+- **Sheet text:** text starting with `=`, `+`, `-` or `@` is saved as plain text, never as a formula.
 
 ## Troubleshooting
 
 | Message | Cause |
 |---|---|
 | `PIN greșit` | The PIN in the app doesn't match `APP_PIN` |
+| `Prea multe încercări…` | 5 wrong PINs → wait 15 minutes or run `unlockPin` |
+| `Limita zilnică…` | 60 readings/day reached → use Manual, or raise `MAX_SCANS_PER_DAY` |
 | `Răspuns invalid…` | Wrong URL (needs `/exec`, not `/dev`) or access isn't set to **Anyone** |
 | `Lipsește foaia…` | `setup()` hasn't been run |
 | `Gemini … 429` | Free-tier limit reached (per minute or per day). Try again shortly |

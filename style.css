@@ -120,3 +120,17 @@ table.items small { color: var(--muted); }
 .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(86px + var(--safe-b)); z-index: 30;
   background: #1c2523; color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 15px; max-width: 90vw; box-shadow: 0 6px 20px #0004; }
 [hidden] { display: none !important; }
+
+.jobs { margin-top: 16px; }
+.jobs h3 { margin: 14px 0 8px; }
+.job { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--card);
+  border: 1px solid var(--line); border-left: 4px solid var(--muted); border-radius: 12px; padding: 9px 10px; margin-bottom: 8px; font-size: 14px; }
+.job small { color: var(--muted); }
+.job.warn { border-left-color: var(--warn); }
+.job.bad { border-left-color: var(--bad); }
+.job.ok { border-left-color: var(--ok); }
+.job-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.mini-spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--brand);
+  border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 4px; }
+label.check { display: flex; gap: 10px; align-items: flex-start; color: var(--text); font-size: 14px; }
+label.check input { width: 20px; height: 20px; margin: 0; flex-shrink: 0; -webkit-appearance: checkbox; appearance: auto; }
